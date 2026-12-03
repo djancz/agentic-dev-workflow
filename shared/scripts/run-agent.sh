@@ -38,6 +38,13 @@
 #                              has no change, untracked files, submodules and files the index hides from
 #                              git status included, else exit 3 (wf sec audit pins its agents to its commit)
 #
+# Temporary files: the agent's TMPDIR is a new directory of this run, wf-run.*, inside the caller's TMPDIR
+# (else /tmp), marked as the run's. When the run ends, in any way, the Go build and module caches, caches
+# built like Go's (staticcheck) and Go work directories in it are removed once no process uses it; other
+# files, such as reports and clones, stay. Each run is listed in $XDG_STATE_HOME/agentic-dev-workflow/
+# run-agent (absolute), else ~/.local/state/…, so that a later run removes the caches of a run whose
+# runner was killed before its cleanup. Nothing outside a run's own directory is ever removed.
+#
 # Exit codes: 0 ok, 2 usage, 3 tree, records or local settings changed, 4 required executable not found,
 #             5 agent failed, timed out (124) or produced no output,
 #             6 the agent reached its usage limit (its message, repeated on stderr, says when it resets),
@@ -45,7 +52,7 @@
 set -eu
 
 usage() {
-    sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -72,6 +79,302 @@ abspath() {
 
 is_uint() {
     case ${1:-} in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+# The run's temporary directory (see the header): run_tmp_tool <command> <log or ""> <arguments>.
+#   create <parent> <registry or "">  make it, mark it, list it; print its path and its registry entry
+#   clean <directory> <entry or "">   remove its caches unless a process uses it; then drop its entry
+#   sweep <registry>                  clean the directories of runs whose runner has ended
+# A directory is this run's only when its marker names it; caches are recognised by their content, never
+# by their names alone. The module cache is read-only, so its directories are made writable first.
+run_tmp=
+run_entry=
+run_tmp_py='
+import os, shutil, stat, subprocess, sys, tempfile
+
+MARKER = ".wf-run-agent"
+SIGNATURE = b"This directory holds cached build artifacts from "
+LOG = sys.argv[2]
+
+
+def note(text):
+    line = "run-agent cleanup: " + text
+    print(line, file=sys.stderr)
+    if LOG:
+        try:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def identity(pid):
+    # What tells this process from a later one with the same pid; None when it has ended.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except (OverflowError, ValueError):
+        return None
+    except OSError:
+        pass
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            fields = f.read().rsplit(b")", 1)[1].split()
+        return None if fields[0] == b"Z" else "stat " + fields[19].decode()
+    except (OSError, IndexError, UnicodeDecodeError):
+        pass
+    try:
+        r = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    except OSError:
+        return "alive"
+    parts = r.stdout.split(None, 1)
+    if r.returncode != 0 or len(parts) < 2:
+        return "alive"
+    return None if parts[0].startswith("Z") else "ps " + parts[1].strip()
+
+
+def users(path):
+    # Other live processes that refer to path (environment, command line or working directory); None when
+    # that cannot be told. Without /proc only command lines are seen.
+    skip = {os.getpid(), os.getppid()}
+    needle = os.fsencode(path)
+    found = []
+    if os.path.isdir("/proc/self"):
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or int(name) in skip:
+                continue
+            base = "/proc/" + name
+            try:
+                with open(base + "/stat", "rb") as f:
+                    if f.read().rsplit(b")", 1)[1].split()[0] == b"Z":
+                        continue
+                hit = False
+                for part in ("environ", "cmdline"):
+                    with open(base + "/" + part, "rb") as f:
+                        hit = hit or needle in f.read()
+                if not hit:
+                    cwd = os.fsencode(os.readlink(base + "/cwd"))
+                    hit = cwd == needle or cwd.startswith(needle + b"/")
+            except (OSError, IndexError):
+                continue
+            if hit:
+                found.append(int(name))
+        return found
+    try:
+        r = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "args="], capture_output=True)
+    except OSError:
+        return None
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        pid, _, args = line.strip().partition(b" ")
+        if pid.isdigit() and int(pid) not in skip and needle in args:
+            found.append(int(pid))
+    return found
+
+
+def build_cache(d):
+    # Go build cache, or one built on its code (staticcheck): its README and its 256 subdirectories.
+    try:
+        with open(os.path.join(d, "README"), "rb") as f:
+            head = f.read(len(SIGNATURE))
+    except OSError:
+        return False
+    return head == SIGNATURE and all(os.path.isdir(os.path.join(d, x)) for x in ("00", "ff"))
+
+
+def module_cache(d):
+    # Go module cache: cache/download holding a module version list (@v) or the checksum database.
+    top = os.path.join(d, "cache", "download")
+    if os.path.islink(top) or not os.path.isdir(top):
+        return False
+    for root, dirs, _ in os.walk(top):
+        if os.path.basename(root) == "@v" or (root == top and "sumdb" in dirs):
+            return True
+    return False
+
+
+def work_dir(name):
+    return name.startswith("go-build") and name[8:].isdigit()
+
+
+def caches(scratch):
+    found = []
+    for root, dirs, _ in os.walk(scratch):
+        keep = []
+        for name in dirs:
+            d = os.path.join(root, name)
+            if os.path.islink(d):
+                continue
+            if work_dir(name) or build_cache(d) or module_cache(d):
+                found.append(d)
+            else:
+                keep.append(name)
+        dirs[:] = keep
+    return found
+
+
+def remove(d):
+    size = 0
+    for root, _, files in os.walk(d):
+        try:
+            os.chmod(root, stat.S_IMODE(os.lstat(root).st_mode) | stat.S_IRWXU)
+        except OSError:
+            pass
+        for name in files:
+            try:
+                size += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    shutil.rmtree(d, ignore_errors=True)
+    return size, not os.path.lexists(d)
+
+
+def owned(scratch):
+    run_id = os.path.basename(scratch)
+    if not os.path.isabs(scratch) or not run_id.startswith("wf-run."):
+        return False
+    try:
+        if not stat.S_ISDIR(os.lstat(scratch).st_mode) or not stat.S_ISREG(os.lstat(os.path.join(scratch, MARKER)).st_mode):
+            return False
+        with open(os.path.join(scratch, MARKER), encoding="utf-8") as f:
+            return f.read() == "run-agent " + run_id + "\n"
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def drop(entry):
+    if entry:
+        try:
+            os.unlink(entry)
+        except OSError:
+            pass
+
+
+def clean(scratch, entry):
+    # True when done, False when left for a later run (the entry stays).
+    if not owned(scratch):
+        drop(entry)
+        return True
+    who = users(scratch)
+    if who is None or who:
+        why = "processes %s still use it" % " ".join(map(str, sorted(who))) if who else "no process list to check"
+        note("left the caches in %s (%s); %s" % (scratch, why, "a later run removes them" if entry else "nothing records them"))
+        return False
+    freed, failed = 0, []
+    for d in caches(scratch):
+        size, ok = remove(d)
+        freed += size
+        if not ok:
+            failed.append(d)
+    for root, _, _ in os.walk(scratch, topdown=False):
+        if root != scratch:
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    if os.listdir(scratch) == [MARKER]:
+        os.unlink(os.path.join(scratch, MARKER))
+        os.rmdir(scratch)
+    if freed:
+        note("removed %.1f MB of caches from %s" % (freed / 1e6, scratch))
+    if failed:
+        note("could not remove " + ", ".join(failed))
+    drop(entry)
+    return True
+
+
+def read(entry):
+    try:
+        with open(entry, encoding="utf-8") as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def ended(fields):
+    pid = fields.get("pid", "")
+    if not pid.isdigit():
+        return True
+    now = identity(int(pid))
+    return now is None or (now != "alive" and fields.get("start", "") not in ("", now))
+
+
+def sweep(registry):
+    try:
+        names = os.listdir(registry)
+    except OSError:
+        return
+    for name in sorted(names):
+        base, claimed, claimer = name.partition(".claim-")
+        if claimed and claimer.isdigit() and identity(int(claimer)) is not None:
+            continue  # another run is cleaning it now
+        entry = os.path.join(registry, name)
+        fields = read(entry)
+        if fields is None or not ended(fields):
+            continue
+        claim = os.path.join(registry, "%s.claim-%d" % (base, os.getpid()))
+        try:
+            os.rename(entry, claim)
+        except OSError:
+            continue
+        if not clean(fields.get("path", ""), claim):
+            try:
+                os.rename(claim, os.path.join(registry, base))
+            except OSError:
+                pass
+
+
+def create(parent, registry):
+    scratch = tempfile.mkdtemp(prefix="wf-run.", dir=os.path.abspath(parent))
+    try:
+        with open(os.path.join(scratch, MARKER), "x", encoding="utf-8") as f:
+            f.write("run-agent " + os.path.basename(scratch) + "\n")
+    except OSError:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+    entry = ""
+    if registry and "\n" not in scratch:
+        owner = os.getppid()
+        try:
+            os.makedirs(registry, mode=0o700, exist_ok=True)
+            entry = os.path.join(registry, "%s.%d" % (os.path.basename(scratch), owner))
+            with open(entry, "x", encoding="utf-8") as f:
+                f.write("path=%s\npid=%d\nstart=%s\n" % (scratch, owner, identity(owner) or ""))
+        except OSError as e:
+            entry = ""
+            note("cannot list %s in %s (%s); if the runner is killed, its caches stay" % (scratch, registry, e))
+    print(scratch)
+    print(entry)
+
+
+command = sys.argv[1]
+if command == "create":
+    create(sys.argv[3], sys.argv[4])
+elif command == "clean":
+    clean(sys.argv[3], sys.argv[4])
+elif command == "sweep":
+    sweep(sys.argv[3])
+'
+
+run_tmp_tool() {
+    python3 -I -c "$run_tmp_py" "$@"
+}
+
+# Where runs are listed for a later cleanup: $XDG_STATE_HOME when absolute, else ~/.local/state; empty
+# without either.
+run_registry() {
+    case ${XDG_STATE_HOME:-} in
+        /*) printf '%s\n' "$XDG_STATE_HOME/agentic-dev-workflow/run-agent" ;;
+        *) if [ -n "${HOME:-}" ]; then printf '%s\n' "$HOME/.local/state/agentic-dev-workflow/run-agent"; fi ;;
+    esac
+}
+
+# On exit, in any way: the caches of this run's temporary directory. It never fails the exit.
+finish_run_tmp() {
+    [ -n "$run_tmp" ] || return 0
+    run_tmp_tool clean "${say_log:-}" "$run_tmp" "$run_entry" || :
 }
 
 # The real path of development/ when it lies outside the repository root; empty otherwise.
@@ -154,7 +457,7 @@ for output_path in "$out" "$log" "$out.tmp" "$out.exit"; do
     [ "$ignore_rc" -ne 1 ] || die 2 "output paths inside the repository must be gitignored: $output_path"
 done
 rm -f "$out.exit"
-trap 'echo $? >"$out.exit"' EXIT
+trap 'exit_code=$?; finish_run_tmp || :; echo "$exit_code" >"$out.exit"' EXIT
 : >"$log"
 say_log=$log
 
@@ -364,6 +667,16 @@ settings_paths=$(python3 "$here/resolve-roles.py" --paths) ||
 user_settings=$(printf '%s\n' "$settings_paths" | sed -n 's/^user: //p')
 project_settings=$(printf '%s\n' "$settings_paths" | sed -n 's/^project: //p')
 
+# The caches of earlier runs whose runner was killed before its cleanup, then this run's own directory,
+# made before the snapshot, so that a TMPDIR inside the tree does not count as a change of the run.
+registry=$(run_registry)
+[ -z "$registry" ] || run_tmp_tool sweep "$say_log" "$registry" || :
+created=$(run_tmp_tool create "$say_log" "${TMPDIR:-/tmp}" "$registry") ||
+    die 2 "cannot make the run's temporary directory in ${TMPDIR:-/tmp}"
+run_tmp=$(printf '%s\n' "$created" | sed -n 1p)
+run_entry=$(printf '%s\n' "$created" | sed -n 2p)
+[ -n "$run_tmp" ] || die 2 "cannot make the run's temporary directory in ${TMPDIR:-/tmp}"
+
 before=$(fingerprint) || die 2 "cannot take a snapshot of the working tree"
 # Checked after the snapshot, so that the run is compared with a tree that was the pinned commit, unchanged.
 if [ -n "${WF_AGENT_EXPECT_HEAD:-}" ]; then
@@ -386,9 +699,9 @@ user_settings_before=$(file_hash "$user_settings")
 : >"$out"
 rc=0
 if [ "$stdout_is_output" = 1 ]; then
-    "$@" <"$prompt" >"$out" 2>"$log" || rc=$?
+    TMPDIR=$run_tmp "$@" <"$prompt" >"$out" 2>"$log" || rc=$?
 else
-    "$@" <"$prompt" >"$log" 2>&1 || rc=$?
+    TMPDIR=$run_tmp "$@" <"$prompt" >"$log" 2>&1 || rc=$?
 fi
 if [ "$agent" = opencode ]; then
     opencode_final "$log" >"$out" || { rc=$?; say "cannot read the final message from the events in $log"; }
