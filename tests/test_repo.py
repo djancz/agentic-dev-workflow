@@ -840,7 +840,35 @@ for a in "$@"; do [ "$prev" = "-o" ] && out=$a; prev=$a; done
 body='## Round 1 — now
 - Verdict: Approved
 - Must-fix open: 0'
+# What a run leaves in its TMPDIR: Go build, staticcheck and (read-only) module caches, a Go work directory,
+# and files that must stay: a report and a clone whose directories only look like caches.
+make_caches() {
+  t=$TMPDIR
+  printf '%s\n' "$t" > "$FAKE_LOG/tmpdir"
+  mkdir -p "$t/gocache/00" "$t/gocache/ff" "$t/xdg/staticcheck/00" "$t/xdg/staticcheck/ff" \
+    "$t/gopath/pkg/mod/cache/download/example.com/m/@v" "$t/gopath/pkg/mod/example.com/m@v1.0.0" \
+    "$t/gotmp/go-build123/b001" "$t/clone/notes/00" "$t/clone/notes/ff" "$t/clone/gocache"
+  echo 'This directory holds cached build artifacts from the Go build system.' > "$t/gocache/README"
+  echo 'This directory holds cached build artifacts from staticcheck.' > "$t/xdg/staticcheck/README"
+  echo object > "$t/gocache/00/0a-d"
+  echo v1.0.0 > "$t/gopath/pkg/mod/cache/download/example.com/m/@v/list"
+  echo 'package m' > "$t/gopath/pkg/mod/example.com/m@v1.0.0/m.go"
+  chmod -R a-w "$t/gopath/pkg/mod/example.com" "$t/gopath/pkg/mod/cache"
+  echo binary > "$t/gotmp/go-build123/b001/x.test"
+  echo 'Notes on the build cache.' > "$t/clone/notes/README"
+  echo kept > "$t/clone/gocache/keep.txt"
+  echo findings > "$t/report.txt"
+}
 case ${FAKE_MODE:-ok} in
+  caches) make_caches ;;
+  caches-only) make_caches; rm -r "$TMPDIR/clone" "$TMPDIR/report.txt" ;;
+  caches-fail) make_caches; echo boom >&2; exit 1 ;;
+  caches-limit) make_caches; echo 'ERROR: You’ve hit your usage limit. Try again at 9:32 PM.' >&2; exit 1 ;;
+  caches-sleep) make_caches; echo $$ > "$FAKE_LOG/agent.pid"; exec sleep 30 ;;
+  caches-linger) make_caches
+    # A child that outlives the agent, as a check of a killed run can; its command line names the directory.
+    python3 -I -c 'import time; time.sleep(30)' "$TMPDIR/linger" </dev/null >/dev/null 2>&1 &
+    echo $! > "$FAKE_LOG/linger.pid" ;;
   fail) echo boom >&2; exit 1 ;;
   empty) exit 0 ;;
   modify) echo changed >> tracked.txt ;;
@@ -905,22 +933,87 @@ class RunAgent(unittest.TestCase):
         self.prompt = self.tmp / 'prompt.md'
         self.prompt.write_text('Run the stage.\n')
         self.out = self.tmp / 'out.md'
+        # The caller's TMPDIR and the state directory that lists runs for a later cleanup.
+        self.tmpdir = self.tmp / 'tmp'
+        self.tmpdir.mkdir()
+        self.registry = self.tmp / 'state' / 'agentic-dev-workflow' / 'run-agent'
         # A cleanup, not tearDown: a test's own cleanups, which make its directories writable again, run first.
         self.addCleanup(shutil.rmtree, self.tmp)
+        self.addCleanup(self.make_writable)
 
-    def run_agent(self, *args: str, mode: str = 'ok', path: str | None = None, cwd: Path | None = None,
-                  script: str | None = None, **env: str):
-        # The runner reads WF_* settings and the user's role settings: none of the caller's may leak in.
-        full_env = {
+    def make_writable(self):
+        for d in [self.tmp, *(p for p in self.tmp.rglob('*') if p.is_dir() and not p.is_symlink())]:
+            d.chmod(d.stat().st_mode | 0o700)
+
+    def agent_env(self, mode: str = 'ok', path: str | None = None, **env: str) -> dict[str, str]:
+        # The runner reads WF_* settings and the user's role settings: none of the caller's may leak in, and
+        # its temporary directories and run list stay in this test's directory.
+        return {
             **{key: value for key, value in os.environ.items() if not key.startswith('WF_')},
             'XDG_CONFIG_HOME': str(self.tmp / 'config'),
+            'XDG_STATE_HOME': str(self.tmp / 'state'),
+            'TMPDIR': str(self.tmpdir),
             'PATH': path or f'{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin',
             'FAKE_MODE': mode,
             'FAKE_LOG': str(self.logs),
             **env,
         }
-        return subprocess.run(['sh', script or str(RUN_AGENT), *args], cwd=cwd or self.repo, env=full_env,
-                              capture_output=True, text=True)
+
+    def run_agent(self, *args: str, mode: str = 'ok', path: str | None = None, cwd: Path | None = None,
+                  script: str | None = None, **env: str):
+        return subprocess.run(['sh', script or str(RUN_AGENT), *args], cwd=cwd or self.repo,
+                              env=self.agent_env(mode, path, **env), capture_output=True, text=True)
+
+    def scratch(self) -> Path:
+        """The temporary directory that the last caches-* run gave its agent."""
+        return Path((self.logs / 'tmpdir').read_text().strip())
+
+    def listed_runs(self) -> list[str]:
+        return sorted(p.name for p in self.registry.iterdir()) if self.registry.exists() else []
+
+    def assert_caches_removed(self, scratch: Path):
+        for rel in ('gocache', 'xdg/staticcheck', 'gopath/pkg/mod', 'gotmp/go-build123'):
+            self.assertFalse((scratch / rel).exists(), f'{rel} is a cache of the run')
+        self.assertEqual((scratch / 'report.txt').read_text(), 'findings\n')
+        self.assertTrue((scratch / 'clone/notes/README').is_file(), 'a README alone does not make a cache')
+        self.assertTrue((scratch / 'clone/gocache/keep.txt').is_file(), 'a name alone does not make a cache')
+
+    @staticmethod
+    def wait_until(condition, what: str, seconds: float = 20):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            if time.monotonic() > deadline:
+                raise AssertionError(f'timed out waiting until {what}')
+            time.sleep(0.1)
+
+    @staticmethod
+    def ended(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        try:
+            return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b')', 1)[1].split()[0] == b'Z'
+        except OSError:
+            return False
+
+    @staticmethod
+    def unused(path: Path) -> bool:
+        """No live process names path in its environment (where /proc shows it)."""
+        if not Path('/proc/self').is_dir():
+            time.sleep(1)
+            return True
+        needle = os.fsencode(str(path))
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                if (proc / 'stat').read_bytes().rsplit(b')', 1)[1].split()[0] != b'Z' and \
+                        needle in (proc / 'environ').read_bytes():
+                    return False
+            except (OSError, IndexError):
+                continue
+        return True
 
     def args_of(self, agent: str) -> str:
         return (self.logs / f'{agent}.args').read_text()
@@ -1354,6 +1447,93 @@ class RunAgent(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn('gemini --skip-trust --approval-mode yolo', r.stdout)
         self.assertIn('--sandbox', r.stdout)
+        self.assertEqual(list(self.tmpdir.iterdir()), [], 'a dry run makes no temporary directory')
+        self.assertFalse(self.registry.exists())
+
+    def test_a_run_removes_its_caches_however_it_ends(self):
+        # Another cache in the caller's TMPDIR is not this run's: it stays, whatever it looks like.
+        foreign = self.tmpdir / 'gocache'
+        for sub in ('00', 'ff'):
+            (foreign / sub).mkdir(parents=True)
+        (foreign / 'README').write_text('This directory holds cached build artifacts from the Go build system.\n')
+        for mode, code, env in (('caches', 0, {}), ('caches-fail', 5, {}), ('caches-limit', 6, {}),
+                                ('caches-sleep', 5, {'WF_AGENT_TIMEOUT': '2'})):
+            with self.subTest(mode=mode):
+                r = self.run_agent('claude', 'rw', str(self.prompt), str(self.out), mode=mode, **env)
+                self.assertEqual(r.returncode, code, r.stderr)
+                self.assertEqual(Path(f'{self.out}.exit').read_text(), f'{code}\n')
+                scratch = self.scratch()
+                self.assertEqual(scratch.parent, self.tmpdir, 'the agent works in a directory of its own')
+                self.assertTrue(scratch.name.startswith('wf-run.'))
+                self.assert_caches_removed(scratch)
+                self.assertIn('run-agent cleanup: removed', r.stderr)
+                self.assertEqual(self.listed_runs(), [], 'a cleaned run is no longer listed')
+        self.assertTrue((foreign / 'README').is_file())
+
+    def test_a_run_with_only_caches_leaves_no_directory(self):
+        r = self.run_agent('codex', 'rw', str(self.prompt), str(self.out), mode='caches-only')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.scratch().exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_caches_in_use_wait_for_a_later_run(self):
+        r = self.run_agent('claude', 'rw', str(self.prompt), str(self.out), mode='caches-linger')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        scratch, pid = self.scratch(), int((self.logs / 'linger.pid').read_text())
+        self.addCleanup(lambda: self.ended(pid) or os.kill(pid, 9))
+        self.assertIn('run-agent cleanup: left the caches in', r.stderr)
+        self.assertTrue((scratch / 'gocache/README').is_file(), 'a process still uses the directory')
+        self.assertEqual(len(self.listed_runs()), 1)
+        # The next run, of any kind, removes them once the process has ended.
+        r = self.run_agent('claude', 'ro', str(self.prompt), str(self.out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((scratch / 'gocache/README').is_file())
+        os.kill(pid, 9)
+        self.wait_until(lambda: self.ended(pid), 'the lingering process ends')
+        r = self.run_agent('claude', 'ro', str(self.prompt), str(self.out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_caches_removed(scratch)
+        self.assertEqual(self.listed_runs(), [])
+
+    def test_the_caches_of_a_killed_runner_go_with_the_next_run(self):
+        runner = subprocess.Popen(['sh', str(RUN_AGENT), 'claude', 'rw', str(self.prompt), str(self.out)],
+                                  cwd=self.repo, env=self.agent_env('caches-sleep'),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        agent_pid = self.logs / 'agent.pid'
+        self.wait_until(agent_pid.exists, 'the agent has made its caches')
+        runner.kill()  # SIGKILL: no trap runs
+        runner.wait()
+        os.kill(int(agent_pid.read_text()), 9)
+        scratch = self.scratch()
+        self.wait_until(lambda: self.unused(scratch), 'no process uses the directory')
+        self.assertFalse(Path(f'{self.out}.exit').exists(), 'the killed runner wrote no exit code')
+        self.assertTrue((scratch / 'gocache/README').is_file())
+        self.assertEqual(len(self.listed_runs()), 1)
+        r = self.run_agent('claude', 'ro', str(self.prompt), str(self.out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_caches_removed(scratch)
+        self.assertEqual(self.listed_runs(), [])
+
+    def test_the_cleanup_removes_only_directories_a_marker_proves_to_be_a_runs(self):
+        self.registry.mkdir(parents=True)
+        cases = {'wf-run.unmarked': None, 'wf-run.misnamed': 'run-agent wf-run.other\n',
+                 'unprefixed': 'run-agent unprefixed\n', 'wf-run.running': 'run-agent wf-run.running\n'}
+        for name, marker in cases.items():
+            d = self.tmpdir / name
+            for sub in ('00', 'ff'):
+                (d / 'gocache' / sub).mkdir(parents=True)
+            (d / 'gocache/README').write_text('This directory holds cached build artifacts from the Go build system.\n')
+            if marker:
+                (d / '.wf-run-agent').write_text(marker)
+            # An ended runner (no such pid), except the last one, which is this live test process.
+            pid = os.getpid() if name == 'wf-run.running' else 2 ** 22 + 1
+            (self.registry / f'{name}.1').write_text(f'path={d}\npid={pid}\nstart=\n')
+        r = self.run_agent('claude', 'ro', str(self.prompt), str(self.out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in cases:
+            with self.subTest(name=name):
+                self.assertTrue((self.tmpdir / name / 'gocache/README').is_file())
+        self.assertEqual(self.listed_runs(), ['wf-run.running.1'], 'an entry of a live runner stays listed')
 
     def test_gemini_headless_write_requires_sandbox(self):
         r = self.run_agent('gemini', 'rw', str(self.prompt), str(self.out))

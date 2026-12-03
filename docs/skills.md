@@ -108,7 +108,11 @@ stage had already changed files (exit 7), it asks: wait for the reset or use an 
 run, and for exit 7 whether to keep or discard the partial change. A delegated run that changes a role
 settings file fails with exit 3, and the loop stops until you have checked it. A review round that marks a
 check of the `AGENTS.md` table `NOT RUN` counts only after the orchestrator has run that check on the
-reviewed commit and it passed; otherwise the round is not appended and the loop asks you.
+reviewed commit and it passed; otherwise the round is not appended and the loop asks you. Each headless
+run gets a `TMPDIR` of its own (`wf-run.*`) inside the one you give it; when the run ends, in any way,
+`run-agent.sh` removes the Go build, module and staticcheck caches and Go work directories there, once no
+process uses them, and keeps other files. Runs are listed under `$XDG_STATE_HOME/agentic-dev-workflow/`
+(default `~/.local/state/`), so a later run removes the caches of a runner that was killed.
 
 Examples:
 

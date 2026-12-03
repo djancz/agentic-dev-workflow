@@ -139,6 +139,9 @@ These rules apply to every stage you delegate, including `wf test`, `wf sec` and
   `<stage>-r<n>-attempt<k>.out.md` with its `.exit` and `.log` (and the prompt to
   `<stage>-r<n>-attempt<k>.prompt.md` when the rerun gets a new one), so the rerun starts with an empty
   out-file.
+- **Temporary files.** The runner gives each run a `TMPDIR` of its own inside the caller's and, however the
+  run ends, removes the Go build, module and staticcheck caches there; a later run removes those a killed
+  runner left. Other files there stay. Prompts point caches at `$TMPDIR`, never at a shared path.
 - **Checks a review did not run.** A review round that marks NOT RUN a check with a command in the
   `AGENTS.md` table hit an environment blocker; `validate-review.py` and `validate-wave-review.py` name
   such checks on a `not run:` line. Before you append the round, run each one yourself on the reviewed
