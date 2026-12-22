@@ -841,13 +841,16 @@ body='## Round 1 — now
 - Verdict: Approved
 - Must-fix open: 0'
 # What a run leaves in its TMPDIR: Go build, staticcheck and (read-only) module caches, a Go work directory,
-# and files that must stay: a report and a clone whose directories only look like caches.
+# Cargo output for the host and for a target triple, and files that must stay: a report, a log beside the
+# Cargo output and a clone whose directories only look like caches.
 make_caches() {
   t=$TMPDIR
   printf '%s\n' "$t" > "$FAKE_LOG/tmpdir"
   mkdir -p "$t/gocache/00" "$t/gocache/ff" "$t/xdg/staticcheck/00" "$t/xdg/staticcheck/ff" \
     "$t/gopath/pkg/mod/cache/download/example.com/m/@v" "$t/gopath/pkg/mod/example.com/m@v1.0.0" \
-    "$t/gotmp/go-build123/b001" "$t/clone/notes/00" "$t/clone/notes/ff" "$t/clone/gocache"
+    "$t/gotmp/go-build123/b001" "$t/clone/notes/00" "$t/clone/notes/ff" "$t/clone/gocache" \
+    "$t/rust/debug/build/dep" "$t/rust/debug/incremental" "$t/rust/wasm32-unknown-unknown/release/deps" \
+    "$t/clone/target/debug/build" "$t/clone/locked"
   echo 'This directory holds cached build artifacts from the Go build system.' > "$t/gocache/README"
   echo 'This directory holds cached build artifacts from staticcheck.' > "$t/xdg/staticcheck/README"
   echo object > "$t/gocache/00/0a-d"
@@ -857,11 +860,17 @@ make_caches() {
   echo binary > "$t/gotmp/go-build123/b001/x.test"
   echo 'Notes on the build cache.' > "$t/clone/notes/README"
   echo kept > "$t/clone/gocache/keep.txt"
+  : > "$t/rust/debug/.cargo-lock"
+  : > "$t/rust/wasm32-unknown-unknown/release/.cargo-lock"
+  echo binary > "$t/rust/debug/build/dep/output"
+  echo 'test result: ok' > "$t/rust/build.log"
+  echo kept > "$t/clone/target/debug/build/keep.txt"
+  echo kept > "$t/clone/locked/.cargo-lock"
   echo findings > "$t/report.txt"
 }
 case ${FAKE_MODE:-ok} in
   caches) make_caches ;;
-  caches-only) make_caches; rm -r "$TMPDIR/clone" "$TMPDIR/report.txt" ;;
+  caches-only) make_caches; rm -r "$TMPDIR/clone" "$TMPDIR/report.txt" "$TMPDIR/rust/build.log" ;;
   caches-fail) make_caches; echo boom >&2; exit 1 ;;
   caches-limit) make_caches; echo 'ERROR: You’ve hit your usage limit. Try again at 9:32 PM.' >&2; exit 1 ;;
   caches-sleep) make_caches; echo $$ > "$FAKE_LOG/agent.pid"; exec sleep 30 ;;
@@ -972,11 +981,15 @@ class RunAgent(unittest.TestCase):
         return sorted(p.name for p in self.registry.iterdir()) if self.registry.exists() else []
 
     def assert_caches_removed(self, scratch: Path):
-        for rel in ('gocache', 'xdg/staticcheck', 'gopath/pkg/mod', 'gotmp/go-build123'):
+        for rel in ('gocache', 'xdg/staticcheck', 'gopath/pkg/mod', 'gotmp/go-build123', 'rust/debug',
+                    'rust/wasm32-unknown-unknown'):
             self.assertFalse((scratch / rel).exists(), f'{rel} is a cache of the run')
         self.assertEqual((scratch / 'report.txt').read_text(), 'findings\n')
         self.assertTrue((scratch / 'clone/notes/README').is_file(), 'a README alone does not make a cache')
         self.assertTrue((scratch / 'clone/gocache/keep.txt').is_file(), 'a name alone does not make a cache')
+        self.assertEqual((scratch / 'rust/build.log').read_text(), 'test result: ok\n', 'a log beside a build stays')
+        self.assertTrue((scratch / 'clone/target/debug/build/keep.txt').is_file(), 'nor do the names of Cargo output')
+        self.assertTrue((scratch / 'clone/locked/.cargo-lock').is_file(), 'nor does a lock file alone')
 
     @staticmethod
     def wait_until(condition, what: str, seconds: float = 20):

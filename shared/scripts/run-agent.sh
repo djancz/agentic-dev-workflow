@@ -40,10 +40,11 @@
 #
 # Temporary files: the agent's TMPDIR is a new directory of this run, wf-run.*, inside the caller's TMPDIR
 # (else /tmp), marked as the run's. When the run ends, in any way, the Go build and module caches, caches
-# built like Go's (staticcheck) and Go work directories in it are removed once no process uses it; other
-# files, such as reports and clones, stay. Each run is listed in $XDG_STATE_HOME/agentic-dev-workflow/
-# run-agent (absolute), else ~/.local/state/…, so that a later run removes the caches of a run whose
-# runner was killed before its cleanup. Nothing outside a run's own directory is ever removed.
+# built like Go's (staticcheck), Go work directories and Cargo build output (target/debug and the like) in
+# it are removed once no process uses it; other files, such as reports, logs beside a build and clones,
+# stay. Each run is listed in $XDG_STATE_HOME/agentic-dev-workflow/run-agent (absolute), else
+# ~/.local/state/…, so that a later run removes the caches of a run whose runner was killed before its
+# cleanup. Nothing outside a run's own directory is ever removed.
 #
 # Exit codes: 0 ok, 2 usage, 3 tree, records or local settings changed, 4 required executable not found,
 #             5 agent failed, timed out (124) or produced no output,
@@ -195,6 +196,14 @@ def module_cache(d):
     return False
 
 
+def cargo_output(d):
+    # Cargo output of one profile (target/debug, target/<triple>/release): its lock file beside its build
+    # directories. Only the profile goes, so logs that an agent wrote into the target directory stay.
+    lock = os.path.join(d, ".cargo-lock")
+    return os.path.isfile(lock) and not os.path.islink(lock) and any(
+        os.path.isdir(os.path.join(d, x)) for x in ("build", "deps", "incremental"))
+
+
 def work_dir(name):
     return name.startswith("go-build") and name[8:].isdigit()
 
@@ -207,7 +216,7 @@ def caches(scratch):
             d = os.path.join(root, name)
             if os.path.islink(d):
                 continue
-            if work_dir(name) or build_cache(d) or module_cache(d):
+            if work_dir(name) or build_cache(d) or module_cache(d) or cargo_output(d):
                 found.append(d)
             else:
                 keep.append(name)

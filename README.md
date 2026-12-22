@@ -244,8 +244,8 @@ on findings and the delta. The orchestrator reads short artifact headers and bou
 A loop stops at its round cap, on stagnant findings or disagreement, or after repeated agent failures
 or timeouts. It lists unresolved findings for your decision. It never approves itself or loops forever.
 Each headless agent works in a `TMPDIR` of its own inside yours. When the run ends, also after a failure,
-a usage limit or a timeout, `run-agent.sh` removes the Go build, module and staticcheck caches there and
-keeps other files, such as reports; a later run removes those that a killed run left.
+a usage limit or a timeout, `run-agent.sh` removes the Go build, module and staticcheck caches and Cargo
+build output there and keeps other files, such as reports; a later run removes those that a killed run left.
 
 ## Deep security audit
 
